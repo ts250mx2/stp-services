@@ -1,6 +1,9 @@
 # Configuraciones del servicio STP
 
 WEBHOOK_STP_URL = "http://app.europiel.com.mx/api/pago/webhookstp"
+CREAR_ORDEN_STP_DB_URL = "http://app.europiel.com.mx/api/pago/CrearOrdenSTPDB"
+ACTUALIZAR_ORDEN_STP_DB_URL = "http://app.europiel.com.mx/api/pago/ActualizarOrdenSTPDB"
+WEBHOOK_CEP_URL = "http://app.europiel.com.mx/api/pago/WebhookCEP"
 
 # URL del WebService
 STP_WEBSERVICE_URL = "https://demo.stpmex.com:7024/speiws/rest/ordenPago/registra"
@@ -20,16 +23,9 @@ STP_TIPO_CUENTA_ORDENANTE = "40"
 STP_TIPO_CUENTA_BENEFICIARIO = "40"
 STP_TIPO_PAGO = "1"
 
-# Parámetros adicionales para el SP
+# Parámetros adicionales de la orden
 STP_CONCEPTO_PAGO = "Prueba REST"
 STP_MONTO = "0.01" # Valor por defecto
-
-# Configuración de Base de Datos
-DB_SERVER = "appserver.europiel.com.mx"
-DB_DATABASE = "rm_europiel_requerimientos"
-DB_USER = "rm_europiel_master"
-DB_PASSWORD = "Pa88word1"
-DB_DRIVER = "{ODBC Driver 17 for SQL Server}" # Driver estándar para SQL Server en Windows
 
 # Configuración de Certificado STP
 STP_CERT_PATH = r"c:\Fuentes\europielprod.pem"

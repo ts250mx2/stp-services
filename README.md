@@ -62,6 +62,16 @@ python stp_client.py
    }'
    ```
 
+### Creación y actualización de órdenes
+
+`POST /crear-orden-stp` llama a los servicios configurados en `config.py` en este orden.
+
+1. Envía a `CrearOrdenSTPDB` un POST JSON con los 16 campos de la orden que recibía el procedimiento SQL. Espera un objeto JSON con la clave de rastreo, por ejemplo `{"claveRastreo":"RASTREO-123"}`. También admite `clave_rastreo`. Si falta la clave, la ruta devuelve un error antes de registrar el pago en STP.
+2. Usa esa clave para firmar la orden y registrarla en STP.
+3. Al recibir el ID de STP, envía a `ActualizarOrdenSTPDB` un POST JSON con `clave_rastreo` e `id_orden_stp`. Si la actualización falla, la ruta registra el error con ambos identificadores y devuelve al cliente la orden que STP ya registró.
+
+La implementación SQL anterior está en [el respaldo de órdenes y CEP](respaldos/crear_orden_y_cep_sql.py.bak).
+
 ### Webhook de Liquidación
 
 El endpoint `POST /webhook` recibe notificaciones de STP y envía un POST JSON a `http://app.europiel.com.mx/api/pago/webhookstp`. Envía los campos `claveRastreo`, `id`, `estado`, `causaDevolucion` y `tsLiquidacion`. Si STP omite `causaDevolucion`, el servicio recibe `null`. El código de guardado anterior está en [el respaldo SQL del webhook](respaldos/webhook_sql.py.bak).
@@ -88,9 +98,9 @@ El webhook responde con el siguiente JSON cuando el servicio de pagos devuelve H
 
 ### Webhook de CEP (Comprobante Electrónico de Pago)
 
-El servicio también expone un endpoint en `/webhook-cep` para recibir notificaciones de CEP.
+El endpoint `POST /webhook-cep` reenvía los ocho campos del comprobante mediante un POST JSON a `WebhookCEP`. Confirma la recepción cuando el servicio responde con HTTP 2xx. Ante una espera agotada devuelve 504 y ante otros fallos de comunicación o respuestas fuera de 2xx devuelve 502.
 
-Para probarlo localmente:
+El siguiente ejemplo llama a la aplicación local y esta reenvía el comprobante al destino configurado en `config.WEBHOOK_CEP_URL`.
 ```bash
 curl -X POST http://localhost:8000/webhook-cep \
 -H "Content-Type: application/json" \
