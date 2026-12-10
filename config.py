@@ -1,5 +1,7 @@
 # Configuraciones del servicio STP
 
+WEBHOOK_STP_URL = "http://app.europiel.com.mx/api/pago/webhookstp"
+
 # URL del WebService
 STP_WEBSERVICE_URL = "https://demo.stpmex.com:7024/speiws/rest/ordenPago/registra"
 

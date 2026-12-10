@@ -108,7 +108,7 @@ async def registrar_pago(order: PaymentOrder):
     return result
 
 @app.post("/webhook", response_model=WebhookResponse)
-async def webhook(request: WebhookRequest):
+def webhook(request: WebhookRequest):
     """
     Endpoint de Webhook para recibir notificaciones de liquidación de STP.
     """
@@ -118,32 +118,24 @@ async def webhook(request: WebhookRequest):
     print(request.model_dump_json(indent=None))
     print("------------------------------------------\n")
     
+    payload = request.model_dump(include={
+        "claveRastreo", "id", "estado", "causaDevolucion", "tsLiquidacion"
+    })
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        
-        # Parámetros para stp_actualizar_orden_webhook
-        params = (
-            request.claveRastreo,
-            request.id,
-            request.estado,
-            request.causaDevolucion,
-            request.tsLiquidacion
+        response = requests.post(
+            config.WEBHOOK_STP_URL,
+            json=payload,
+            timeout=10,
+            allow_redirects=False,
         )
-        
-        query = "{CALL stp_actualizar_orden_webhook (?, ?, ?, ?, ?)}"
-        print(f"Ejecutando actualización Webhook: EXEC stp_actualizar_orden_webhook '{request.claveRastreo}', {request.id}, '{request.estado}'")
-        
-        cursor.execute(query, params)
-        conn.commit()
-        conn.close()
-        print("Base de datos actualizada correctamente vía Webhook.")
-        
-    except Exception as e:
-        print(f"Error al actualizar la base de datos en el webhook: {e}")
-        # Opcionalmente podrías lanzar una excepción si quieres que STP reintente el webhook
-        # raise HTTPException(status_code=500, detail="Error interno al procesar webhook")
-        
+    except requests.Timeout as exc:
+        raise HTTPException(status_code=504, detail="El servicio de pagos tardó en responder") from exc
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail="Error de comunicación con el servicio de pagos") from exc
+
+    if not 200 <= response.status_code < 300:
+        raise HTTPException(status_code=502, detail=f"El servicio de pagos respondió con HTTP {response.status_code}")
+
     return {"mensaje": "recibido"}
 
 @app.post("/webhook-cep", response_model=WebhookResponse)

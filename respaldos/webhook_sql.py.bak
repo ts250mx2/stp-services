@@ -1,0 +1,60 @@
+class WebhookRequest(BaseModel):
+    id: int
+    empresa: str
+    claveRastreo: str
+    estado: str
+    causaDevolucion: Optional[str] = None
+    tsLiquidacion: str
+
+class WebhookResponse(BaseModel):
+    mensaje: str
+
+@app.post("/webhook", response_model=WebhookResponse)
+async def webhook(request: WebhookRequest):
+    """
+    Endpoint de Webhook para recibir notificaciones de liquidación de STP.
+    """
+    print(f"Notificación de Liquidación recibida: ID {request.id}, Rastreo: {request.claveRastreo}, Estado: {request.estado}")
+    
+    print("\n--- Webhook Request JSON para Postman ---")
+    print(request.model_dump_json(indent=None))
+    print("------------------------------------------\n")
+    
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        # Parámetros para stp_actualizar_orden_webhook
+        params = (
+            request.claveRastreo,
+            request.id,
+            request.estado,
+            request.causaDevolucion,
+            request.tsLiquidacion
+        )
+        
+        query = "{CALL stp_actualizar_orden_webhook (?, ?, ?, ?, ?)}"
+        print(f"Ejecutando actualización Webhook: EXEC stp_actualizar_orden_webhook '{request.claveRastreo}', {request.id}, '{request.estado}'")
+        
+        cursor.execute(query, params)
+        conn.commit()
+        conn.close()
+        print("Base de datos actualizada correctamente vía Webhook.")
+        
+    except Exception as e:
+        print(f"Error al actualizar la base de datos en el webhook: {e}")
+        # Opcionalmente podrías lanzar una excepción si quieres que STP reintente el webhook
+        # raise HTTPException(status_code=500, detail="Error interno al procesar webhook")
+        
+    return {"mensaje": "recibido"}
+
+def get_db_connection():
+    conn_str = (
+        f"DRIVER={config.DB_DRIVER};"
+        f"SERVER={config.DB_SERVER};"
+        f"DATABASE={config.DB_DATABASE};"
+        f"UID={config.DB_USER};"
+        f"PWD={config.DB_PASSWORD};"
+        f"TrustServerCertificate=yes;"
+    )
+    return pyodbc.connect(conn_str)

@@ -64,9 +64,9 @@ python stp_client.py
 
 ### Webhook de Liquidación
 
-El servicio expone un endpoint en `/webhook` para recibir notificaciones de STP.
+El endpoint `POST /webhook` recibe notificaciones de STP y envía un POST JSON a `http://app.europiel.com.mx/api/pago/webhookstp`. Envía los campos `claveRastreo`, `id`, `estado`, `causaDevolucion` y `tsLiquidacion`. Si STP omite `causaDevolucion`, el servicio recibe `null`. El código de guardado anterior está en [el respaldo SQL del webhook](respaldos/webhook_sql.py.bak).
 
-Para probarlo localmente:
+El siguiente ejemplo llama a la aplicación local, que reenviará la notificación al servicio de pagos configurado en `config.WEBHOOK_STP_URL`.
 ```bash
 curl -X POST http://localhost:8000/webhook \
 -H "Content-Type: application/json" \
@@ -80,7 +80,8 @@ curl -X POST http://localhost:8000/webhook \
 }"
 ```
 
-Respuesta esperada:
+El webhook responde con el siguiente JSON cuando el servicio de pagos devuelve HTTP 2xx. Si se agota el tiempo de espera, responde con 504. Ante otros errores de comunicación o respuestas fuera de 2xx, responde con 502.
+
 ```json
 {"mensaje":"recibido"}
 ```
