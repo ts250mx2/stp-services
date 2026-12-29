@@ -72,6 +72,49 @@ python stp_client.py
 
 La implementación SQL anterior está en [el respaldo de órdenes y CEP](respaldos/crear_orden_y_cep_sql.py.bak).
 
+### Consultar las llamadas a los webhooks
+
+Al recibir la primera notificación, FastAPI crea `logs/` junto a `main.py`. Escribe una línea JSON por evento, con la hora local del servidor y su desfase UTC. La cuenta que ejecuta el servicio necesita permiso de escritura en esa carpeta. Si falla la escritura, el evento se envía al registro de advertencias del proceso.
+
+| Archivo diario | Contenido |
+| --- | --- |
+| `webhook_cep_YYYY-MM-DD.log` | Recepción, intento de envío a `WebhookCEP` y resultado |
+| `webhook_stp_YYYY-MM-DD.log` | Llamadas a `POST /webhook` y resultado del envío a `webhookstp` |
+| `errores_YYYY-MM-DD.log` | Copia de los resultados con errores de ambos webhooks |
+
+Desde la carpeta del proyecto en PowerShell, después de la primera llamada de CEP del día, puedes seguir el archivo en vivo.
+
+```powershell
+$hoy = Get-Date -Format 'yyyy-MM-dd'
+Get-Content ".\logs\webhook_cep_$hoy.log" -Tail 20 -Wait
+```
+
+Para confirmar que Python llegó al punto de enviar el CEP, busca `envio_cep` en el archivo o en la consola de Uvicorn con nivel `INFO`. Los tres eventos comparten el mismo `id_solicitud`.
+
+1. `recepcion` indica que FastAPI validó el cuerpo de la solicitud.
+2. `envio_cep` se escribe justo antes de ejecutar `requests.post`, con la clave de rastreo, el método y el destino configurado en `WEBHOOK_CEP_URL`. Se omiten las credenciales, los parámetros de consulta y el fragmento. El intento queda registrado aunque falle la conexión.
+3. `resultado` indica si se recibió respuesta de la API de pagos. Para comprobar la llegada a IIS, compara la hora de `envio_cep` con el registro del servidor teniendo en cuenta el desfase UTC.
+
+Para consultar los resultados de una clave de rastreo en ambos webhooks, reemplaza el valor de `$clave`.
+
+```powershell
+$clave = 'RASTREO-123'
+Get-Content .\logs\webhook_*.log | ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.clave_rastreo -eq $clave -and $_.evento -eq 'resultado' } |
+    Select-Object fecha, ruta, http_local, http_pagos, duracion_ms, exito, filas, error
+```
+
+Para `/webhook` de liquidación se registran `recepcion` y `resultado`. Se registra la IP que ve FastAPI, que puede ser la del proxy. La bitácora omite los cuerpos completos, la CLABE, el RFC, el nombre, la URL del comprobante y el sello. Limita el acceso a los archivos porque contienen IP y claves de rastreo.
+
+| Señal | Interpretación |
+| --- | --- |
+| `http_local=422`, `http_pagos=null` | FastAPI rechazó la solicitud antes del reenvío. Solo se genera el resultado con `campos_invalidos`. |
+| `http_local=502` | `http_pagos` conserva el código original de la API o vale `null` si falló la conexión. |
+| `http_local=504` | Se agotó la espera de la API de pagos. |
+| `http_local=200` | La API respondió 2xx. Para respuestas JSON de hasta 64 KiB se anotan `exito` y `filas` o `filasAfectadas` si vienen en el primer nivel. Un error declarado o cero filas también queda en el archivo de errores. |
+
+Un acuse HTTP 200 por sí solo no confirma la escritura en SQL. Las llamadas directas a la API de pagos que omiten FastAPI se consultan en los registros de IIS.
+
 ### Webhook de Liquidación
 
 El endpoint `POST /webhook` recibe notificaciones de STP y envía un POST JSON a `http://app.europiel.com.mx/api/pago/webhookstp`. Envía los campos `claveRastreo`, `id`, `estado`, `causaDevolucion` y `tsLiquidacion`. Si STP omite `causaDevolucion`, el servicio recibe `null`. El código de guardado anterior está en [el respaldo SQL del webhook](respaldos/webhook_sql.py.bak).

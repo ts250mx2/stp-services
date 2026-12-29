@@ -22,6 +22,7 @@ class PagoServicesTests(unittest.TestCase):
         stack.enter_context(patch.object(requests.adapters.HTTPAdapter, "send", self.respond))
         stack.enter_context(patch("builtins.print"))
         cert_path = Path(stack.enter_context(TemporaryDirectory())) / "test.pem"
+        stack.enter_context(patch.object(main.webhook_log, "LOG_DIR", cert_path.parent / "logs"))
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         cert_path.write_bytes(key.private_bytes(
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
