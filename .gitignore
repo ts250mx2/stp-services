@@ -11,3 +11,5 @@ venv.bak/
 .vscode/
 .idea/
 *.log
+pago.token
+webhook.token

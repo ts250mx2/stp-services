@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -16,12 +17,19 @@ import main
 class PagoServicesTests(unittest.TestCase):
     def setUp(self):
         self.sent = []
+        self.authorization = []
         self.replies = []
         stack = ExitStack()
         self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(
+            os.environ,
+            PAGO_BEARER_TOKEN="token-local-de-prueba",
+            WEBHOOK_BEARER_TOKEN="token-webhook-de-prueba",
+        ))
         stack.enter_context(patch.object(requests.adapters.HTTPAdapter, "send", self.respond))
         stack.enter_context(patch("builtins.print"))
         cert_path = Path(stack.enter_context(TemporaryDirectory())) / "test.pem"
+        stack.enter_context(patch.object(main, "TOKEN_DIR", cert_path.parent))
         stack.enter_context(patch.object(main.webhook_log, "LOG_DIR", cert_path.parent / "logs"))
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         cert_path.write_bytes(key.private_bytes(
@@ -41,13 +49,16 @@ class PagoServicesTests(unittest.TestCase):
 
     def respond(self, request, **kwargs):
         self.sent.append((request.method, request.url, json.loads(request.body)))
+        self.authorization.append(request.headers.get("Authorization"))
         self.assertTrue(self.replies, "Solicitud HTTP inesperada")
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
-        status, body = reply
+        status, body, *headers = reply
         response = requests.Response()
         response.status_code = status
+        if headers:
+            response.headers.update(headers[0])
         response.request = request
         response.url = request.url
         response._content = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -61,6 +72,7 @@ class PagoServicesTests(unittest.TestCase):
         for key in ("claveRastreo", "clave_rastreo"):
             with self.subTest(key=key):
                 self.sent.clear()
+                self.authorization.clear()
                 self.replies = [(200, {key: "RASTREO-1"}), (200, {"resultado": {"id": 42}}), (204, None)]
                 result = self.invoke("/crear-orden-stp", self.order)
                 self.assertEqual(result.model_dump(), {"clave_rastreo": "RASTREO-1", "id_orden_stp": 42})
@@ -70,6 +82,10 @@ class PagoServicesTests(unittest.TestCase):
                     ("PUT", main.config.STP_WEBSERVICE_URL),
                     ("POST", main.config.ACTUALIZAR_ORDEN_STP_DB_URL),
                 ])
+                self.assertTrue(self.sent[0][1].startswith("https://"))
+                self.assertTrue(self.sent[2][1].startswith("https://"))
+                bearer = "Bearer token-local-de-prueba"
+                self.assertEqual(self.authorization, [bearer, None, bearer])
                 expected_fields = (
                     "nombreBeneficiario", "cuentaBeneficiario", "tipoCuentaBeneficiario",
                     "rfcCurpBeneficiario", "institucionContraparte", "nombreOrdenante",
@@ -83,6 +99,41 @@ class PagoServicesTests(unittest.TestCase):
                 self.assertEqual(self.sent[1][2]["referenciaNumerica"], self.order.referenciaNumerica)
                 self.assertTrue(self.sent[1][2]["firma"])
                 self.assertEqual(self.sent[2][2], {"clave_rastreo": "RASTREO-1", "id_orden_stp": 42})
+
+    def test_token_ausente_o_invalido_impide_cualquier_llamada(self):
+        for token in (None, "", "   ", "Bearer token-local", "prueba\r\nX-Test: valor"):
+            with self.subTest(token=token), patch.dict(os.environ):
+                if token is None:
+                    os.environ.pop("PAGO_BEARER_TOKEN")
+                else:
+                    os.environ["PAGO_BEARER_TOKEN"] = token
+                with self.assertRaises(HTTPException) as error:
+                    self.invoke("/crear-orden-stp", self.order)
+                self.assertEqual(error.exception.status_code, 503)
+                self.assertEqual(self.sent, [])
+
+    def test_http_en_creacion_o_actualizacion_detiene_el_flujo_antes_de_crear(self):
+        for setting in ("CREAR_ORDEN_STP_DB_URL", "ACTUALIZAR_ORDEN_STP_DB_URL"):
+            with self.subTest(setting=setting), patch.object(main.config, setting, "http://pagos.test/api"):
+                with self.assertRaises(HTTPException) as error:
+                    self.invoke("/crear-orden-stp", self.order)
+                self.assertEqual(error.exception.status_code, 503)
+                self.assertEqual(self.sent, [])
+
+    def test_creacion_no_autorizada_no_envia_pago_a_stp(self):
+        self.replies = [(401, {"claveRastreo": "RASTREO-IGNORADO"})]
+        with self.assertRaises(HTTPException) as error:
+            self.invoke("/crear-orden-stp", self.order)
+        self.assertEqual(error.exception.status_code, 502)
+        self.assertEqual([url for _, url, _ in self.sent], [main.config.CREAR_ORDEN_STP_DB_URL])
+        self.assertEqual(self.authorization, ["Bearer token-local-de-prueba"])
+
+    def test_no_reenvia_el_token_en_una_redireccion(self):
+        self.replies = [(307, b"", {"Location": "https://otro.test/orden"})]
+        with self.assertRaises(HTTPException) as error:
+            self.invoke("/crear-orden-stp", self.order)
+        self.assertEqual(error.exception.status_code, 502)
+        self.assertEqual([url for _, url, _ in self.sent], [main.config.CREAR_ORDEN_STP_DB_URL])
 
     def test_creacion_fallida_detiene_el_pago(self):
         for reply in ((503, {}), (200, {}), (200, {"claveRastreo": ""}), (200, b"<html>"), requests.Timeout()):
@@ -110,6 +161,17 @@ class PagoServicesTests(unittest.TestCase):
         self.assertEqual(result.model_dump(), {"clave_rastreo": "RASTREO-2", "id_orden_stp": 77})
         self.assertEqual(len(self.sent), 3)
 
+    def test_webhook_de_liquidacion_usa_su_propio_bearer(self):
+        aviso = main.WebhookRequest(
+            id=42, empresa="Prueba", claveRastreo="RASTREO-1",
+            estado="Liquidado", tsLiquidacion="20260101123000",
+        )
+        self.replies = [(204, None)]
+        self.assertEqual(self.invoke("/webhook", aviso), {"mensaje": "recibido"})
+        self.assertEqual(self.sent[0][:2], ("POST", main.config.WEBHOOK_STP_URL))
+        self.assertTrue(self.sent[0][1].startswith("https://"))
+        self.assertEqual(self.authorization, ["Bearer token-webhook-de-prueba"])
+
     def test_cep_confirma_solo_si_el_servicio_acepta_los_ocho_campos(self):
         payload = {
             "rfcCep": "RFC-DE-PRUEBA", "urlCEP": "https://example.test/cep",
@@ -125,6 +187,8 @@ class PagoServicesTests(unittest.TestCase):
                 self.invoke("/webhook-cep", cep)
             self.assertEqual(error.exception.status_code, status)
         self.assertEqual(self.sent, [("POST", main.config.WEBHOOK_CEP_URL, payload)] * 3)
+        self.assertTrue(self.sent[0][1].startswith("https://"))
+        self.assertEqual(self.authorization, ["Bearer token-webhook-de-prueba"] * 3)
 
 
 if __name__ == "__main__":

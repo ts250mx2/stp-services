@@ -1,9 +1,9 @@
 # Configuraciones del servicio STP
 
-WEBHOOK_STP_URL = "http://app.europiel.com.mx/api/pago/webhookstp"
-CREAR_ORDEN_STP_DB_URL = "http://app.europiel.com.mx/api/pago/CrearOrdenSTPDB"
-ACTUALIZAR_ORDEN_STP_DB_URL = "http://app.europiel.com.mx/api/pago/ActualizarOrdenSTPDB"
-WEBHOOK_CEP_URL = "http://app.europiel.com.mx/api/pago/WebhookCEP"
+WEBHOOK_STP_URL = "https://app.europiel.com.mx/api/Pago/WebhookSTP"
+CREAR_ORDEN_STP_DB_URL = "https://app.europiel.com.mx/api/Pago/CrearOrdenSTPDB"
+ACTUALIZAR_ORDEN_STP_DB_URL = "https://app.europiel.com.mx/api/Pago/ActualizarOrdenSTPDB"
+WEBHOOK_CEP_URL = "https://app.europiel.com.mx/api/Pago/WebhookCEP"
 
 # URL del WebService
 STP_WEBSERVICE_URL = "https://demo.stpmex.com:7024/speiws/rest/ordenPago/registra"

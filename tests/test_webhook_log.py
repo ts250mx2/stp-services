@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import unittest
 from contextlib import ExitStack
 from datetime import datetime
@@ -30,6 +31,12 @@ class WebhookLogTests(unittest.IsolatedAsyncioTestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.directory = Path(stack.enter_context(TemporaryDirectory()))
+        stack.enter_context(patch.object(main, "TOKEN_DIR", self.directory))
+        stack.enter_context(patch.dict(
+            os.environ,
+            PAGO_BEARER_TOKEN="PRIVADO-ordenes",
+            WEBHOOK_BEARER_TOKEN="PRIVADO-webhooks",
+        ))
         stack.enter_context(patch.object(webhook_log, "LOG_DIR", self.directory))
         self.http = stack.enter_context(patch.object(requests.adapters.HTTPAdapter, "send"))
 
@@ -92,16 +99,48 @@ class WebhookLogTests(unittest.IsolatedAsyncioTestCase):
         if failed:
             self.assertEqual(self.records("errores")[-1], end)
 
-    async def test_ambos_webhooks_aceptan_204_y_separan_los_logs(self):
+    async def test_ambos_webhooks_funcionan_sin_token_de_ordenes_y_separan_los_logs(self):
+        del os.environ["PAGO_BEARER_TOKEN"]
         for path, payload in (("/webhook", STP), ("/webhook-cep", CEP)):
             self.assertEqual(await self.post(path, payload), (200, {"mensaje": "recibido"}))
+            request = self.http.call_args.args[0]
+            self.assertEqual(request.headers["Authorization"], "Bearer PRIVADO-webhooks")
             self.check_result(path, 200, 204, False)
         self.assertEqual(len(self.records("webhook_stp")), 2)
         self.assertEqual(len(self.records("webhook_cep")), 3)
         self.assertEqual(self.records("errores"), [])
 
+    async def check_config_error(self, path, payload):
+        status, body = await self.post(path, payload)
+        self.assertEqual(status, 503)
+        self.assertNotIn("PRIVADO", json.dumps(body))
+        self.http.assert_not_called()
+        prefix = "webhook_cep" if path == "/webhook-cep" else "webhook_stp"
+        records = self.records(prefix)
+        self.assertNotIn("envio_cep", [entry["evento"] for entry in records])
+        result = records[-1]
+        self.assertEqual(result["evento"], "resultado")
+        self.assertEqual(result["error"], "configuracion")
+        self.assertEqual(result["http_local"], 503)
+        self.assertIsNone(result["http_pagos"])
+        self.assertEqual(self.records("errores")[-1], result)
+
+    async def test_token_de_ordenes_no_sustituye_al_token_de_webhooks(self):
+        del os.environ["WEBHOOK_BEARER_TOKEN"]
+        for path, payload in (("/webhook", STP), ("/webhook-cep", CEP)):
+            with self.subTest(path=path):
+                await self.check_config_error(path, payload)
+
+    async def test_rechaza_url_de_webhook_http_o_con_credenciales_sin_enviar(self):
+        for path, payload, setting in (
+            ("/webhook", STP, "WEBHOOK_STP_URL"), ("/webhook-cep", CEP, "WEBHOOK_CEP_URL"),
+        ):
+            for url in ("http://pagos.test/api", "https://PRIVADO-user:PRIVADO-pass@pagos.test/api"):
+                with self.subTest(path=path, url=url), patch.object(main.config, setting, url):
+                    await self.check_config_error(path, payload)
+
     async def test_envio_cep_ya_esta_en_disco_al_iniciar_post_aunque_haya_timeout(self):
-        url = "https://PRIVADO-user:PRIVADO-pass@pagos.test:8443/api/WebhookCEP?token=PRIVADO#PRIVADO"
+        url = "https://pagos.test:8443/api/WebhookCEP?token=PRIVADO#PRIVADO"
 
         def interceptar(destino, **kwargs):
             self.assertEqual(destino, url)
@@ -123,9 +162,13 @@ class WebhookLogTests(unittest.IsolatedAsyncioTestCase):
         self.check_result("/webhook-cep", 504, None, True)
 
     async def test_rechazo_del_servicio_conserva_codigo_original(self):
-        status, _ = await self.post("/webhook-cep", CEP, 422, {"detail": "PRIVADO-error"})
-        self.assertEqual(status, 502)
-        self.check_result("/webhook-cep", 502, 422, True)
+        for path, payload in (("/webhook", STP), ("/webhook-cep", CEP)):
+            for remote in (401, 403, 422):
+                with self.subTest(path=path, remote=remote):
+                    status, body = await self.post(path, payload, remote, {"detail": "PRIVADO-error"})
+                    self.assertEqual(status, 502)
+                    self.assertNotIn("PRIVADO", json.dumps(body))
+                    self.check_result(path, 502, remote, True)
 
     async def test_timeout_y_fallo_de_conexion_sin_respuesta_http(self):
         for exc, expected in ((requests.Timeout, 504), (requests.ConnectionError, 502)):

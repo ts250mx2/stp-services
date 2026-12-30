@@ -126,7 +126,8 @@ def registro_webhook(ruta, peticion, clave):
         yield datos
     except HTTPException as exc:
         datos["http_local"] = exc.status_code
-        datos.setdefault("error", "timeout" if exc.status_code == 504 else "comunicacion")
+        motivo = {503: "configuracion", 504: "timeout"}.get(exc.status_code, "comunicacion")
+        datos.setdefault("error", motivo)
         raise
     except Exception:
         datos.update(http_local=500, error="interno")

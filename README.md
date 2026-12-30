@@ -62,6 +62,40 @@ python stp_client.py
    }'
    ```
 
+### Tokens de salida para la API de Pagos
+
+Python agrega `Authorization: Bearer <token>` a las peticiones HTTPS a Pagos. Cada par de servicios usa una credencial independiente. Ninguna se envía a STP. Las rutas de entrada de FastAPI requieren controles de acceso propios.
+
+| Destinos | Archivo del usuario que ejecuta Uvicorn | Variable de entorno opcional |
+| --- | --- | --- |
+| `CrearOrdenSTPDB`, `ActualizarOrdenSTPDB` | `~/.config/stp-services/pago.token` | `PAGO_BEARER_TOKEN` |
+| `WebhookSTP`, `WebhookCEP` | `~/.config/stp-services/webhook.token` | `WEBHOOK_BEARER_TOKEN` |
+
+Al arrancar, el servicio usa la variable de entorno si está definida. Si está ausente, lee el archivo correspondiente. Cada archivo contiene solo el valor del token en una línea, sin comillas ni el prefijo `Bearer`. No se cargan archivos `.env`. Si cambias un archivo, reinicia Uvicorn y comprueba que una variable de entorno anterior no esté sustituyendo el valor nuevo.
+
+En Ubuntu, ejecuta este bloque en Bash con el mismo usuario que ejecuta Uvicorn para guardar el token de los webhooks. Si ya tienes `pago.token`, se conserva. Para configurar el de órdenes por primera vez, repite el bloque cambiando únicamente el nombre del archivo a `pago.token`.
+
+```bash
+(
+    set -e
+    umask 077
+    carpeta="$HOME/.config/stp-services"
+    archivo="$carpeta/webhook.token"
+    mkdir -p "$carpeta"
+    chmod 700 "$carpeta"
+    read -rsp 'Token sin prefijo Bearer: ' valor
+    printf '\n'
+    if [[ -z "$valor" || "$valor" == *[[:space:]]* ]]; then
+        echo 'El token está vacío o contiene espacios. No se guardó.'
+        exit 1
+    fi
+    printf '%s\n' "$valor" > "$archivo"
+    chmod 600 "$archivo"
+)
+```
+
+Antes de desplegar, comprueba que las cuatro URL de Pagos de `config.py` acepten HTTPS con certificados válidos. Conserva la configuración de STP propia del servidor. Una credencial ausente o inválida impide el envío de las solicitudes que la requieren y devuelve 503. Las otras rutas conservan su propia credencial. Los destinos de creación y actualización se validan juntos antes de iniciar la orden.
+
 ### Creación y actualización de órdenes
 
 `POST /crear-orden-stp` llama a los servicios configurados en `config.py` en este orden.
@@ -110,6 +144,7 @@ Para `/webhook` de liquidación se registran `recepcion` y `resultado`. Se regis
 | --- | --- |
 | `http_local=422`, `http_pagos=null` | FastAPI rechazó la solicitud antes del reenvío. Solo se genera el resultado con `campos_invalidos`. |
 | `http_local=502` | `http_pagos` conserva el código original de la API o vale `null` si falló la conexión. |
+| `http_local=503`, `error=configuracion` | Comprueba el token de los webhooks y la URL HTTPS de destino. Se detuvo el reenvío antes de contactar a Pagos. |
 | `http_local=504` | Se agotó la espera de la API de pagos. |
 | `http_local=200` | La API respondió 2xx. Para respuestas JSON de hasta 64 KiB se anotan `exito` y `filas` o `filasAfectadas` si vienen en el primer nivel. Un error declarado o cero filas también queda en el archivo de errores. |
 
@@ -117,7 +152,7 @@ Un acuse HTTP 200 por sí solo no confirma la escritura en SQL. Las llamadas dir
 
 ### Webhook de Liquidación
 
-El endpoint `POST /webhook` recibe notificaciones de STP y envía un POST JSON a `http://app.europiel.com.mx/api/pago/webhookstp`. Envía los campos `claveRastreo`, `id`, `estado`, `causaDevolucion` y `tsLiquidacion`. Si STP omite `causaDevolucion`, el servicio recibe `null`. El código de guardado anterior está en [el respaldo SQL del webhook](respaldos/webhook_sql.py.bak).
+El endpoint `POST /webhook` recibe notificaciones de STP y envía un POST JSON a `https://app.europiel.com.mx/api/Pago/WebhookSTP`. Envía los campos `claveRastreo`, `id`, `estado`, `causaDevolucion` y `tsLiquidacion`. Si STP omite `causaDevolucion`, el servicio recibe `null`. El código de guardado anterior está en [el respaldo SQL del webhook](respaldos/webhook_sql.py.bak).
 
 El siguiente ejemplo llama a la aplicación local, que reenviará la notificación al servicio de pagos configurado en `config.WEBHOOK_STP_URL`.
 ```bash
