@@ -1,5 +1,6 @@
+from getpass import getpass
+
 import requests
-import json
 
 url = "http://127.0.0.1:8000/crear-orden-stp"
 
@@ -11,11 +12,12 @@ payload = {
     "id_bloque": 1
 }
 
-print(f"Testing {url} with payload: {json.dumps(payload, indent=2)}")
-
-try:
-    response = requests.post(url, json=payload)
+if __name__ == "__main__":
+    token = getpass("PAGO_BEARER_TOKEN sin prefijo Bearer (solo entorno de pruebas): ").strip()
+    if not token:
+        raise SystemExit("Falta el token. No se envió la solicitud.")
+    response = requests.post(
+        url, json=payload, headers={"Authorization": f"Bearer {token}"}, allow_redirects=False, timeout=30,
+    )
     print(f"Status Code: {response.status_code}")
     print(f"Response Body: {response.text}")
-except Exception as e:
-    print(f"Error: {e}")

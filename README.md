@@ -19,7 +19,7 @@ Cada entorno conserva su propio `config.py` fuera de Git. **Si actualizas una in
    ```bash
    test -e config.py || (umask 077 && cp config.example.py config.py)
    ```
-3. Sustituye los dominios de ejemplo y completa los datos de la empresa, la cuenta y las instituciones. La plantilla lee la ruta y contraseña de la llave de las variables `STP_CERT_PATH` y `STP_CERT_PASSWORD`. Guarda los secretos fuera de Git y configura los [tokens de Pagos](#tokens-de-salida-para-la-api-de-pagos).
+3. Sustituye los dominios de ejemplo y completa los datos de la empresa, la cuenta y las instituciones. La plantilla lee la ruta y contraseña de la llave de las variables `STP_CERT_PATH` y `STP_CERT_PASSWORD`. Guarda los secretos fuera de Git y configura los [tokens de órdenes y webhooks](#tokens-de-salida-para-la-api-de-pagos).
 
 ## Uso
 
@@ -69,25 +69,57 @@ python stp_client.py
    }'
    ```
 
+### Acceso a crear-orden-stp
+
+Solo `POST /crear-orden-stp` exige el encabezado `Authorization: Bearer <token>`. Python valida la solicitud con el mismo `PAGO_BEARER_TOKEN` que usa para llamar a `CrearOrdenSTPDB` y `ActualizarOrdenSTPDB`. Esa credencial no se envía a STP. Los webhooks siguen usando `WEBHOOK_BEARER_TOKEN` para sus envíos a Pagos.
+
+1. Si ya tienes `PAGO_BEARER_TOKEN` o `~/.config/stp-services/pago.token` configurado para Uvicorn, reutiliza ese valor. La variable tiene prioridad sobre el archivo, incluso si está vacía. Al cambiar el token, actualiza también los clientes que crean órdenes.
+2. Configura los clientes y reinicia Uvicorn tras el despliegue o al cambiar el archivo. En Postman selecciona **Authorization → Bearer Token** y pega solo el valor. Para el acceso remoto usa HTTPS o un túnel SSH. No envíes el secreto por HTTP a la IP pública.
+3. Para probar sin crear una orden, envía un objeto vacío `{}` desde la instancia. **La primera prueba genera un intento de auditoría** y devuelve `401`. Con el token válido se espera `422` porque faltan los campos obligatorios. Si presentas un Bearer y falta la configuración de acceso del servidor o es inválida, se devuelve `503`.
+
+```bash
+url=http://127.0.0.1:8000/crear-orden-stp
+curl -i -H 'Content-Type: application/json' -d '{}' "$url"
+printf 'Authorization: Bearer %s\n' "${PAGO_BEARER_TOKEN-$(< "$HOME/.config/stp-services/pago.token")}" |
+    curl -i -H @- -H 'Content-Type: application/json' -d '{}' "$url"
+```
+
+### Auditoría de intentos rechazados
+
+Antes de responder `401` en `POST /crear-orden-stp`, el servicio intenta un único POST HTTPS a `/api/Pago/RegistrarIntentoSTP`. Usa el `PAGO_BEARER_TOKEN` configurado en el servidor. El encabezado recibido del cliente se descarta. La solicitud rechazada no crea una orden, no llama a STP y no actualiza Pagos.
+
+| Solicitud | `motivo` |
+| --- | --- |
+| Sin encabezado `Authorization` o con el encabezado vacío | `SIN_BEARER` |
+| Credencial incorrecta, formato inválido o encabezado duplicado | `BEARER_INVALIDO` |
+
+El JSON de auditoría incluye `nombreBeneficiario`, `cuentaBeneficiario`, `tipoCuentaBeneficiario`, `institucionContraparte`, `monto`, `conceptoPago`, `id_sucursal` e `id_bloque`. Si faltan tipo de cuenta, institución, monto o concepto, se usan los valores configurados para las órdenes. Los demás campos ausentes se envían como texto vacío o cero. El origen de `ip_origen` es el cliente que identifica Uvicorn y `user_agent` viene del encabezado HTTP. El servicio determina el `motivo`. Estos datos describen un intento y no acreditan un pago.
+
+Si el `config.py` local aún no incluye `REGISTRAR_INTENTO_STP_URL`, se usa el mismo esquema, servidor y puerto de `CREAR_ORDEN_STP_DB_URL` con la ruta `/api/Pago/RegistrarIntentoSTP`. Con el servidor de Europiel, la URL es `https://app.europiel.com.mx/api/Pago/RegistrarIntentoSTP`.
+
+La llamada de auditoría tiene un tiempo de espera de 3 segundos por conexión y lectura, sin redirecciones ni reintentos. Si falla, se mantiene el `401` y Uvicorn registra una advertencia. Para revisar el resultado HTTP sin imprimir credenciales ni datos bancarios, ejecuta `grep -aF 'RegistrarIntentoSTP' uvicorn.log | tail -20`. Un resultado HTTP exitoso por sí solo no confirma la inserción en la base de datos.
+
 ### Tokens de salida para la API de Pagos
 
-Python agrega `Authorization: Bearer <token>` a las peticiones HTTPS a Pagos. Cada par de servicios usa una credencial independiente. Ninguna se envía a STP. Las rutas de entrada de FastAPI requieren controles de acceso propios.
+Python agrega `Authorization: Bearer <token>` a las peticiones HTTPS a Pagos. Los webhooks utilizan una credencial independiente de la de órdenes y auditoría. Ninguna se envía a STP.
 
 | Destinos | Archivo del usuario que ejecuta Uvicorn | Variable de entorno opcional |
 | --- | --- | --- |
-| `CrearOrdenSTPDB`, `ActualizarOrdenSTPDB` | `~/.config/stp-services/pago.token` | `PAGO_BEARER_TOKEN` |
+| `CrearOrdenSTPDB`, `ActualizarOrdenSTPDB`, `RegistrarIntentoSTP` | `~/.config/stp-services/pago.token` | `PAGO_BEARER_TOKEN` |
 | `WebhookSTP`, `WebhookCEP` | `~/.config/stp-services/webhook.token` | `WEBHOOK_BEARER_TOKEN` |
 
 Al arrancar, el servicio usa la variable de entorno si está definida. Si está ausente, lee el archivo correspondiente. Cada archivo contiene solo el valor del token en una línea, sin comillas ni el prefijo `Bearer`. No se cargan archivos `.env`. Si cambias un archivo, reinicia Uvicorn y comprueba que una variable de entorno anterior no esté sustituyendo el valor nuevo.
 
-En Ubuntu, ejecuta este bloque en Bash con el mismo usuario que ejecuta Uvicorn para guardar el token de los webhooks. Si ya tienes `pago.token`, se conserva. Para configurar el de órdenes por primera vez, repite el bloque cambiando únicamente el nombre del archivo a `pago.token`.
+### Guardar un token en Ubuntu
+
+Si ya tienes los tokens configurados, omite este paso. Para guardar el token de órdenes, ejecuta este bloque en Bash como el usuario de Uvicorn. Para guardar el de webhooks, cambia el nombre del archivo a `webhook.token`. El bloque reemplaza solo el archivo seleccionado.
 
 ```bash
 (
     set -e
     umask 077
     carpeta="$HOME/.config/stp-services"
-    archivo="$carpeta/webhook.token"
+    archivo="$carpeta/pago.token"
     mkdir -p "$carpeta"
     chmod 700 "$carpeta"
     read -rsp 'Token sin prefijo Bearer: ' valor
@@ -101,7 +133,7 @@ En Ubuntu, ejecuta este bloque en Bash con el mismo usuario que ejecuta Uvicorn 
 )
 ```
 
-Antes de desplegar, comprueba que las cuatro URL de Pagos de `config.py` acepten HTTPS con certificados válidos. Conserva la configuración de STP propia del servidor. Una credencial ausente o inválida impide el envío de las solicitudes que la requieren y devuelve 503. Las otras rutas conservan su propia credencial. Los destinos de creación y actualización se validan juntos antes de iniciar la orden.
+Antes de desplegar, comprueba que las URL de Pagos acepten HTTPS con certificados válidos. Conserva la configuración de STP propia del servidor. Una credencial ausente o inválida impide el envío de las solicitudes que la requieren. Los destinos de creación y actualización se validan juntos antes de iniciar la orden.
 
 ### Creación y actualización de órdenes
 

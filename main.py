@@ -1,7 +1,8 @@
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from typing import Optional
 from stp_client import STPClient
@@ -9,11 +10,14 @@ import webhook_log
 import uvicorn
 import config
 import base64
+import logging
+import math
 import os
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import urlsplit
+from secrets import compare_digest
+from urllib.parse import urljoin, urlsplit
 from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 import json
@@ -27,7 +31,7 @@ TOKEN_FILES = {
 }
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=len(TOKEN_FILES))
 def _token_archivo(ruta: Path) -> str:
     try:
         return ruta.read_text(encoding="utf-8").strip()
@@ -36,17 +40,24 @@ def _token_archivo(ruta: Path) -> str:
         return ""
 
 
-def _token_pago(variable: str) -> str:
+def _leer_token(variable: str) -> str:
     valor = os.getenv(variable)
     if valor is not None:
         return valor.strip()
     return _token_archivo(TOKEN_DIR / TOKEN_FILES[variable])
 
 
+def _token_configurado(variable: str) -> str:
+    token = _leer_token(variable)
+    if not token or not token.isascii() or not token.isprintable() or " " in token:
+        raise HTTPException(status_code=503, detail=f"Configuración inválida de {variable}")
+    return token
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     for variable in TOKEN_FILES:
-        _token_pago(variable)
+        _leer_token(variable)
     try:
         yield
     finally:
@@ -55,6 +66,29 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="STP Payment Service", lifespan=lifespan)
 client = STPClient()
+bearer_orden = HTTPBearer(scheme_name="CrearOrdenBearer", auto_error=False)
+logger = logging.getLogger("uvicorn.error")
+
+
+async def verificar_bearer_orden(
+    request: Request,
+    credencial: Optional[HTTPAuthorizationCredentials] = Depends(bearer_orden),
+) -> None:
+    autorizaciones = request.headers.getlist("authorization")
+    if (
+        len(autorizaciones) != 1
+        or credencial is None
+        or not credencial.credentials.isascii()
+        or not compare_digest(credencial.credentials, _token_configurado("PAGO_BEARER_TOKEN"))
+    ):
+        motivo = "BEARER_INVALIDO" if any(a.strip() for a in autorizaciones) else "SIN_BEARER"
+        await registrar_intento_stp(request, motivo)
+        raise HTTPException(
+            status_code=401,
+            detail="Token de acceso ausente o inválido",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
 
 class PaymentOrder(BaseModel):
     claveRastreo: Optional[str] =""
@@ -137,6 +171,14 @@ class WebhookResponse(BaseModel):
 @app.exception_handler(RequestValidationError)
 async def registrar_error_validacion(request: Request, exc: RequestValidationError):
     ruta = getattr(request.scope.get("route"), "path", request.scope["path"])
+    # FastAPI detecta el JSON mal formado antes de ejecutar las dependencias.
+    if request.method == "POST" and ruta == "/crear-orden-stp" and any(
+        error["type"] == "json_invalid" for error in exc.errors()
+    ):
+        try:
+            await verificar_bearer_orden(request, await bearer_orden(request))
+        except HTTPException as rechazo:
+            return await http_exception_handler(request, rechazo)
     if request.method == "POST" and ruta in webhook_log.ARCHIVOS:
         await run_in_threadpool(webhook_log.registrar_validacion, ruta, request, exc.errors())
     return await request_validation_exception_handler(request, exc)
@@ -152,17 +194,15 @@ def _headers_pago(variable: str, *urls: str) -> dict:
         if not seguro:
             raise HTTPException(status_code=503, detail="Pagos requiere HTTPS sin credenciales en la URL")
 
-    token = _token_pago(variable)
-    if not token or not token.isascii() or not token.isprintable() or " " in token:
-        raise HTTPException(status_code=503, detail=f"Configuración inválida de {variable}")
+    token = _token_configurado(variable)
     return {"Authorization": f"Bearer {token}"}
 
 
-def post_pago_service(url: str, payload: dict, *, headers: dict, registro=None) -> requests.Response:
+def post_pago_service(url: str, payload: dict, *, headers: dict, registro=None, timeout=10) -> requests.Response:
     if registro is not None and registro["ruta"] == "/webhook-cep":
         webhook_log.registrar_envio_cep(registro, url)
     try:
-        response = requests.post(url, json=payload, headers=headers, timeout=10, allow_redirects=False)
+        response = requests.post(url, json=payload, headers=headers, timeout=timeout, allow_redirects=False)
     except requests.Timeout as exc:
         raise HTTPException(status_code=504, detail="El servicio de pagos tardó en responder") from exc
     except requests.RequestException as exc:
@@ -173,6 +213,63 @@ def post_pago_service(url: str, payload: dict, *, headers: dict, registro=None) 
     if not 200 <= response.status_code < 300:
         raise HTTPException(status_code=502, detail=f"El servicio de pagos respondió con HTTP {response.status_code}")
     return response
+
+
+def _datos_intento_stp(datos: dict, request: Request, motivo: str) -> dict:
+    # La autenticación falla antes de validar el modelo. Aceptar solo los campos de auditoría.
+    def texto(campo, predeterminado=""):
+        valor = datos.get(campo)
+        return str(valor) if type(valor) in (str, int) else predeterminado
+
+    def identificador(campo):
+        try:
+            return int(texto(campo))
+        except ValueError:
+            return 0
+
+    try:
+        monto = float(datos.get("monto", config.STP_MONTO))
+        if not math.isfinite(monto):
+            monto = 0.0
+    except (TypeError, ValueError, OverflowError):
+        monto = 0.0
+
+    return {
+        "nombreBeneficiario": texto("nombreBeneficiario"),
+        "cuentaBeneficiario": texto("cuentaBeneficiario"),
+        "tipoCuentaBeneficiario": texto("tipoCuentaBeneficiario", config.STP_TIPO_CUENTA_BENEFICIARIO),
+        "institucionContraparte": texto("institucionContraparte", config.STP_INSTITUCION_CONTRAPARTE),
+        "monto": monto,
+        "conceptoPago": texto("conceptoPago", config.STP_CONCEPTO_PAGO),
+        "id_sucursal": identificador("id_sucursal"),
+        "id_bloque": identificador("id_bloque"),
+        "ip_origen": request.client.host if request.client else "",
+        "user_agent": request.headers.get("user-agent", ""),
+        "motivo": motivo,
+    }
+
+
+async def registrar_intento_stp(request: Request, motivo: str) -> None:
+    try:
+        url = getattr(config, "REGISTRAR_INTENTO_STP_URL", None)
+        if url is None:
+            # Los servidores con config.py anterior ya tienen el destino de Pagos.
+            url = urljoin(config.CREAR_ORDEN_STP_DB_URL, "/api/Pago/RegistrarIntentoSTP")
+        headers = _headers_pago("PAGO_BEARER_TOKEN", url)
+        try:
+            datos = await request.json()
+        except (ValueError, RecursionError):
+            datos = {}
+        payload = _datos_intento_stp(datos if isinstance(datos, dict) else {}, request, motivo)
+        respuesta = await run_in_threadpool(
+            post_pago_service, url, payload, headers=headers, timeout=3,
+        )
+        logger.info("RegistrarIntentoSTP motivo=%s http=%s", motivo, respuesta.status_code)
+    except HTTPException as exc:
+        logger.warning("Falló RegistrarIntentoSTP motivo=%s detalle=%s", motivo, exc.detail)
+    except Exception as exc:
+        # La auditoría nunca debe impedir el 401 ni revelar el cuerpo o las credenciales.
+        logger.warning("Falló RegistrarIntentoSTP motivo=%s error=%s", motivo, type(exc).__name__)
 
 
 @app.post("/registrar-pago")
@@ -232,7 +329,15 @@ def crear_orden_en_servicio(order_data: PaymentOrder, headers: dict) -> str:
     raise HTTPException(status_code=502, detail="CrearOrdenSTPDB no devolvió una clave de rastreo válida")
 
 
-@app.post("/crear-orden-stp", response_model=CreateOrderResponse)
+@app.post(
+    "/crear-orden-stp",
+    response_model=CreateOrderResponse,
+    dependencies=[Depends(verificar_bearer_orden)],
+    responses={
+        401: {"description": "Se requiere un Bearer válido"},
+        503: {"description": "Configuración de acceso o de Pagos no disponible"},
+    },
+)
 def crear_orden_stp(request_in: CreateOrderRequest):
     # Validar ambos destinos antes de iniciar una orden que podría mover dinero.
     headers_pago = _headers_pago(

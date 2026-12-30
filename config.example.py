@@ -8,6 +8,7 @@ WEBHOOK_STP_URL = f"{PAGO_BASE_URL}/WebhookSTP"
 WEBHOOK_CEP_URL = f"{PAGO_BASE_URL}/WebhookCEP"
 CREAR_ORDEN_STP_DB_URL = f"{PAGO_BASE_URL}/CrearOrdenSTPDB"
 ACTUALIZAR_ORDEN_STP_DB_URL = f"{PAGO_BASE_URL}/ActualizarOrdenSTPDB"
+REGISTRAR_INTENTO_STP_URL = f"{PAGO_BASE_URL}/RegistrarIntentoSTP"
 
 STP_WEBSERVICE_URL = "https://stp.example.invalid/speiws/rest/ordenPago/registra"
 STP_EMPRESA = ""

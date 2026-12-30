@@ -40,7 +40,7 @@ class WebhookLogTests(unittest.IsolatedAsyncioTestCase):
         stack.enter_context(patch.object(webhook_log, "LOG_DIR", self.directory))
         self.http = stack.enter_context(patch.object(requests.adapters.HTTPAdapter, "send"))
 
-    async def post(self, path, payload, status=204, body=None):
+    async def post(self, path, payload, status=204, body=None, *, authorization=None):
         response = requests.Response()
         response.status_code = status
         response._content = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -53,6 +53,8 @@ class WebhookLogTests(unittest.IsolatedAsyncioTestCase):
             "headers": [(b"content-type", b"application/json")], "query_string": b"",
             "client": ("127.0.0.1", 12345), "server": ("test", 80),
         }
+        if authorization is not None:
+            scope["headers"].append((b"authorization", authorization))
         messages = []
         received = False
 
@@ -209,12 +211,27 @@ class WebhookLogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.records("errores")[-1], result)
 
     async def test_json_incompleto_y_error_en_otra_ruta(self):
-        for ruta in ("/webhook", "/crear-orden-stp"):
-            status, _ = await self.post(ruta, b'{"dato":"PRIVADO"')
-            self.assertEqual(status, 422)
+        incompleto = b'{"dato":"PRIVADO"'
+        status, _ = await self.post("/webhook", incompleto)
+        self.assertEqual(status, 422)
+        status, _ = await self.post("/crear-orden-stp", incompleto, authorization=b"Bearer PRIVADO-ordenes")
+        self.assertEqual(status, 422)
         self.http.assert_not_called()
         self.assertEqual(len(self.records("errores")), 1)
         self.assertEqual(self.records("webhook_stp")[0]["campos_invalidos"], ["body"])
+
+    async def test_json_incompleto_sin_bearer_solo_registra_el_intento(self):
+        url = "https://pagos.test/api/Pago/RegistrarIntentoSTP"
+        with patch.object(main.config, "REGISTRAR_INTENTO_STP_URL", url, create=True):
+            status, _ = await self.post("/crear-orden-stp", b'{"dato":"PRIVADO"')
+        self.assertEqual(status, 401)
+        self.http.assert_called_once()
+        envio = self.http.call_args.args[0]
+        self.assertEqual(envio.url, url)
+        self.assertEqual(envio.headers["Authorization"], "Bearer PRIVADO-ordenes")
+        self.assertEqual(json.loads(envio.body)["motivo"], "SIN_BEARER")
+        self.assertNotIn(b"PRIVADO", envio.body)
+        self.assertFalse(self.records("errores"))
 
     async def test_cambio_de_dia_y_respuesta_no_json(self):
         with patch.object(webhook_log, "datetime") as reloj:
