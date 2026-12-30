@@ -9,10 +9,17 @@ Este servicio permite registrar órdenes de pago en el ambiente de pruebas de ST
 
 ## Instalación
 
+Cada entorno conserva su propio `config.py` fuera de Git. **Si actualizas una instalación donde Git todavía controla ese archivo, haz una copia privada fuera del repositorio antes del primer pull.** La actualización que deja de rastrearlo puede eliminarlo del directorio de trabajo. Restáuralo desde tu copia antes de iniciar el servicio y verifica las cuatro URL HTTPS de Pagos.
+
 1. Instala las dependencias:
    ```bash
    pip install -r requirements.txt
    ```
+2. Solo en una instalación nueva, crea el archivo local a partir de la plantilla.
+   ```bash
+   test -e config.py || (umask 077 && cp config.example.py config.py)
+   ```
+3. Sustituye los dominios de ejemplo y completa los datos de la empresa, la cuenta y las instituciones. La plantilla lee la ruta y contraseña de la llave de las variables `STP_CERT_PATH` y `STP_CERT_PASSWORD`. Guarda los secretos fuera de Git y configura los [tokens de Pagos](#tokens-de-salida-para-la-api-de-pagos).
 
 ## Uso
 
